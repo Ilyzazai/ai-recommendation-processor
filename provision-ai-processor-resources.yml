@@ -1,0 +1,266 @@
+name: Provision AI Recommendation Processor Azure Resources
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Choose create or destroy"
+        required: true
+        default: "create"
+        type: choice
+        options:
+          - create
+          - destroy
+      deploy_code:
+        description: "Deploy Function App code after creating resources?"
+        required: true
+        default: true
+        type: boolean
+
+env:
+  # ===== Project naming =====
+  RG: rg-ai-processor-demo
+  LOCATION: eastus2
+
+  # Storage account names must be globally unique and lowercase.
+  # Change this if Azure says the name is already taken.
+  STORAGE_ACCOUNT: aiprocilyas123
+
+  INPUT_CONTAINER: analyzer-input
+  OUTPUT_CONTAINER: ai-output
+
+  FUNCTION_APP: func-ai-processor-ilyas
+
+  # Azure OpenAI resource name. Must be globally unique enough for your subscription/region.
+  OPENAI_ACCOUNT: openai-ai-processor-ilyas
+  OPENAI_LOCATION: eastus2
+
+  # Azure OpenAI deployment used by ai_client.py.
+  # If Azure rejects the model/version, deploy the model from Foundry first
+  # or update these values to match what your subscription/region supports.
+  OPENAI_DEPLOYMENT: gpt-5
+  OPENAI_MODEL_NAME: gpt-5
+  OPENAI_MODEL_VERSION: "2025-08-07"
+  OPENAI_SKU_NAME: GlobalStandard
+  OPENAI_SKU_CAPACITY: "1"
+
+  # If your Function files are in the root of your private repo, keep "."
+  # If this workflow is inside the team repo, change this to "ai-recommendation-processor"
+  FUNCTION_PROJECT_PATH: "."
+
+jobs:
+  destroy:
+    name: Destroy resource group
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'destroy' }}
+
+    steps:
+      - name: Azure Login
+        uses: azure/login@v3
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Delete all AI processor resources
+        shell: bash
+        run: |
+          set -e
+
+          echo "Deleting resource group: $RG"
+          az group delete \
+            --name "$RG" \
+            --yes \
+            --no-wait
+
+          echo "Delete started. Azure will remove all resources in this resource group."
+
+  create:
+    name: Create Azure resources
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'create' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v3
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Create resource group
+        shell: bash
+        run: |
+          set -e
+
+          az group create \
+            --name "$RG" \
+            --location "$LOCATION"
+
+      - name: Create storage account and blob containers
+        shell: bash
+        run: |
+          set -e
+
+          az storage account create \
+            --name "$STORAGE_ACCOUNT" \
+            --resource-group "$RG" \
+            --location "$LOCATION" \
+            --sku Standard_LRS \
+            --kind StorageV2 \
+            --min-tls-version TLS1_2 \
+            --allow-blob-public-access false
+
+          STORAGE_CONNECTION_STRING=$(az storage account show-connection-string \
+            --resource-group "$RG" \
+            --name "$STORAGE_ACCOUNT" \
+            --query connectionString \
+            --output tsv)
+
+          az storage container create \
+            --name "$INPUT_CONTAINER" \
+            --connection-string "$STORAGE_CONNECTION_STRING" \
+            --public-access off
+
+          az storage container create \
+            --name "$OUTPUT_CONTAINER" \
+            --connection-string "$STORAGE_CONNECTION_STRING" \
+            --public-access off
+
+          echo "Storage account and containers created."
+
+      - name: Create Azure OpenAI resource
+        shell: bash
+        run: |
+          set -e
+
+          az cognitiveservices account create \
+            --name "$OPENAI_ACCOUNT" \
+            --resource-group "$RG" \
+            --location "$OPENAI_LOCATION" \
+            --kind OpenAI \
+            --sku S0 \
+            --custom-domain "$OPENAI_ACCOUNT" \
+            --yes
+
+          echo "Azure OpenAI resource created."
+
+      - name: Create Azure OpenAI model deployment
+        shell: bash
+        run: |
+          set -e
+
+          echo "Creating Azure OpenAI deployment: $OPENAI_DEPLOYMENT"
+
+          az cognitiveservices account deployment create \
+            --resource-group "$RG" \
+            --name "$OPENAI_ACCOUNT" \
+            --deployment-name "$OPENAI_DEPLOYMENT" \
+            --model-format OpenAI \
+            --model-name "$OPENAI_MODEL_NAME" \
+            --model-version "$OPENAI_MODEL_VERSION" \
+            --sku-name "$OPENAI_SKU_NAME" \
+            --sku-capacity "$OPENAI_SKU_CAPACITY"
+
+          echo "Azure OpenAI deployment created."
+
+      - name: Create Azure Function App
+        shell: bash
+        run: |
+          set -e
+
+          az functionapp create \
+            --resource-group "$RG" \
+            --name "$FUNCTION_APP" \
+            --storage-account "$STORAGE_ACCOUNT" \
+            --consumption-plan-location "$LOCATION" \
+            --runtime python \
+            --runtime-version 3.11 \
+            --functions-version 4 \
+            --os-type Linux
+
+          echo "Function App created."
+
+      - name: Configure Function App settings
+        shell: bash
+        run: |
+          set -e
+
+          STORAGE_CONNECTION_STRING=$(az storage account show-connection-string \
+            --resource-group "$RG" \
+            --name "$STORAGE_ACCOUNT" \
+            --query connectionString \
+            --output tsv)
+
+          OPENAI_API_KEY=$(az cognitiveservices account keys list \
+            --resource-group "$RG" \
+            --name "$OPENAI_ACCOUNT" \
+            --query key1 \
+            --output tsv)
+
+          OPENAI_BASE_URL="https://${OPENAI_ACCOUNT}.openai.azure.com/openai/v1/"
+
+          az functionapp config appsettings set \
+            --resource-group "$RG" \
+            --name "$FUNCTION_APP" \
+            --settings \
+              STORAGE_CONNECTION_STRING="$STORAGE_CONNECTION_STRING" \
+              INPUT_CONTAINER="$INPUT_CONTAINER" \
+              INPUT_BLOB_NAME="analyzer-output.json" \
+              OUTPUT_CONTAINER="$OUTPUT_CONTAINER" \
+              LATEST_OUTPUT_BLOB_NAME="latest/ai_recommendations.json" \
+              HISTORY_OUTPUT_PREFIX="history" \
+              AI_MODE="azure-openai" \
+              OPENAI_BASE_URL="$OPENAI_BASE_URL" \
+              OPENAI_API_KEY="$OPENAI_API_KEY" \
+              AZURE_OPENAI_DEPLOYMENT="$OPENAI_DEPLOYMENT"
+
+          echo "Function App settings configured."
+
+      - name: Deploy Function App code
+        if: ${{ github.event.inputs.deploy_code == 'true' }}
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ env.FUNCTION_APP }}
+          package: ${{ env.FUNCTION_PROJECT_PATH }}
+          scm-do-build-during-deployment: true
+          enable-oryx-build: true
+
+      - name: Show final connection details
+        shell: bash
+        run: |
+          set -e
+
+          FUNCTION_URL=$(az functionapp function show \
+            --resource-group "$RG" \
+            --name "$FUNCTION_APP" \
+            --function-name process \
+            --query invokeUrlTemplate \
+            --output tsv 2>/dev/null || true)
+
+          FUNCTION_KEY=$(az functionapp function keys list \
+            --resource-group "$RG" \
+            --name "$FUNCTION_APP" \
+            --function-name process \
+            --query default \
+            --output tsv 2>/dev/null || true)
+
+          echo "Resources created."
+          echo "Resource group: $RG"
+          echo "Storage account: $STORAGE_ACCOUNT"
+          echo "Input blob path: $INPUT_CONTAINER/analyzer-output.json"
+          echo "Latest output path: $OUTPUT_CONTAINER/latest/ai_recommendations.json"
+          echo "Function App: $FUNCTION_APP"
+          echo "Azure OpenAI deployment: $OPENAI_DEPLOYMENT"
+
+          if [ -n "$FUNCTION_URL" ]; then
+            echo "Function URL:"
+            echo "$FUNCTION_URL"
+          else
+            echo "Function URL not available yet. It may appear after deployment finishes."
+          fi
+
+          if [ -n "$FUNCTION_KEY" ]; then
+            echo "Function key was generated. Store it in GitHub Secret if another workflow needs to trigger the Function."
+          else
+            echo "Function key not available yet. Try again after deployment finishes."
+          fi
